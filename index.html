@@ -1,0 +1,455 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>リップルタンクシミュレーター</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <style>
+        body {
+            background-color: #0f172a; /* Tailwind slate-900 */
+            color: #f8fafc;
+            margin: 0;
+            overflow: hidden;
+            display: flex;
+            flex-direction: column;
+            height: 100vh;
+        }
+        #canvas-container {
+            flex-grow: 1;
+            display: flex;
+            justify-content: center;
+            align-items: center;
+            padding: 1rem;
+            position: relative;
+        }
+        canvas {
+            background-color: #000;
+            box-shadow: 0 0 20px rgba(0, 150, 255, 0.3);
+            border-radius: 8px;
+            /* 内部解像度と表示サイズを分離してパフォーマンスを確保 */
+            width: 100%;
+            max-width: 800px;
+            aspect-ratio: 16 / 10;
+            cursor: crosshair;
+            image-rendering: pixelated; /* シャープなピクセル表示 */
+        }
+        .control-panel {
+            background: rgba(30, 41, 59, 0.9);
+            padding: 1rem;
+            border-top: 1px solid #334155;
+            z-index: 10;
+        }
+    </style>
+</head>
+<body>
+
+    <div id="canvas-container">
+        <!-- 内部解像度 480x300 でピクセル計算を行います -->
+        <canvas id="rippleCanvas" width="480" height="300"></canvas>
+    </div>
+
+    <div class="control-panel flex flex-col gap-3">
+        <div class="flex justify-between items-center">
+            <div>
+                <h1 class="text-xl font-bold text-blue-400 mb-1">🌊 波の干渉・回折シミュレーター</h1>
+                <p class="text-xs text-slate-400">スリットを用いた物理実験（ヤングの実験など）を再現できます。</p>
+            </div>
+            <div class="flex gap-2">
+                <button id="presetSingleSlitBtn" class="bg-indigo-600 hover:bg-indigo-700 text-white px-3 py-1.5 rounded shadow transition text-sm whitespace-nowrap">シングルスリット</button>
+                <button id="presetDoubleSlitBtn" class="bg-indigo-600 hover:bg-indigo-700 text-white px-3 py-1.5 rounded shadow transition text-sm whitespace-nowrap">ダブルスリット</button>
+            </div>
+        </div>
+        
+        <div class="flex flex-wrap gap-4 items-center justify-between bg-slate-800 p-2 rounded">
+            <div class="flex gap-4 items-center">
+                <div class="flex flex-col">
+                    <label for="toolSelect" class="text-xs text-slate-300 mb-1">マウス操作</label>
+                    <select id="toolSelect" class="bg-slate-700 text-white text-sm rounded px-2 py-1 outline-none border border-slate-600">
+                        <option value="source">🟢 点波源を置く (同位相)</option>
+                        <option value="source_inv">🔴 点波源を置く (逆位相)</option>
+                        <option value="wall">🧱 壁を描く (ドラッグ)</option>
+                        <option value="eraser">🧽 壁を消す (ドラッグ)</option>
+                    </select>
+                </div>
+                <div class="flex flex-col">
+                    <label for="freqSlider" class="text-xs text-slate-300 mb-1">波の周波数</label>
+                    <input type="range" id="freqSlider" min="0.1" max="1.0" step="0.05" value="0.4" class="w-32">
+                </div>
+                <div class="flex flex-col justify-center ml-2 border-l border-slate-600 pl-4">
+                    <label class="text-sm text-yellow-300 flex items-center gap-2 cursor-pointer mt-1 hover:text-yellow-100 transition font-semibold">
+                        <input type="checkbox" id="intensityCheckbox" class="form-checkbox h-4 w-4 rounded text-yellow-500 cursor-pointer">
+                        干渉縞を強調 (節と腹を表示)
+                    </label>
+                    <label class="text-sm text-slate-300 flex items-center gap-2 cursor-pointer mt-1 hover:text-white transition">
+                        <input type="checkbox" id="reflectCheckbox" class="form-checkbox h-4 w-4 rounded text-indigo-500 cursor-pointer">
+                        端で反射させる
+                    </label>
+                </div>
+            </div>
+            
+            <button id="clearBtn" class="bg-red-500 hover:bg-red-600 text-white px-4 py-1.5 rounded shadow transition text-sm font-semibold whitespace-nowrap">
+                すべてクリア
+            </button>
+        </div>
+    </div>
+
+    <script>
+        const canvas = document.getElementById('rippleCanvas');
+        const ctx = canvas.getContext('2d', { willReadFrequently: true });
+        
+        // 内部解像度
+        const width = canvas.width;
+        const height = canvas.height;
+        
+        // 波動方程式用のバッファ（現在と過去）
+        let buffer1 = new Float32Array(width * height);
+        let buffer2 = new Float32Array(width * height);
+        
+        // 描画用のImageData
+        const imgData = ctx.createImageData(width, height);
+        const data = imgData.data;
+
+        // 壁のマップ（障害物）
+        let wallMap = new Uint8Array(width * height);
+
+        // 波源のリスト
+        let sources = [];
+        
+        // 操作状態
+        let currentTool = 'source';
+        let isDragging = false;
+        let isReflective = false;
+        let isIntensityMode = false;
+        let lastPos = null; // 直前のマウス/タッチ座標を記録する変数
+
+        // シミュレーションのパラメータ
+        const damping = 0.995; // 減衰率
+        let frequency = parseFloat(document.getElementById('freqSlider').value);
+        let time = 0;
+
+        // 強度マップ（節と腹を記録するための時間平均バッファ）
+        let intensityMap = new Float32Array(width * height);
+
+        // 吸収境界（スポンジ層）用の減衰マップ
+        let dampingMap = new Float32Array(width * height);
+
+        function updateDampingMap() {
+            for (let y = 0; y < height; y++) {
+                for (let x = 0; x < width; x++) {
+                    const index = x + y * width;
+                    if (isReflective) {
+                        dampingMap[index] = damping;
+                    } else {
+                        const margin = 50; // 吸収層の厚さ（ピクセル）
+                        let edgeDistX = Math.min(x, width - 1 - x);
+                        let edgeDistY = Math.min(y, height - 1 - y);
+                        let edgeDist = Math.min(edgeDistX, edgeDistY);
+
+                        if (edgeDist < margin) {
+                            // 端に向かって滑らかに減衰率を下げる（急激に0にすると反射するため0.9で止める）
+                            let factor = edgeDist / margin;
+                            dampingMap[index] = 0.9 + (damping - 0.9) * factor;
+                        } else {
+                            dampingMap[index] = damping;
+                        }
+                    }
+                }
+            }
+        }
+
+        // 初期化
+        updateDampingMap();
+
+        // コントロールのイベント
+        document.getElementById('freqSlider').addEventListener('input', (e) => {
+            frequency = parseFloat(e.target.value);
+        });
+
+        document.getElementById('reflectCheckbox').addEventListener('change', (e) => {
+            isReflective = e.target.checked;
+            updateDampingMap();
+        });
+
+        document.getElementById('intensityCheckbox').addEventListener('change', (e) => {
+            isIntensityMode = e.target.checked;
+        });
+
+        document.getElementById('toolSelect').addEventListener('change', (e) => {
+            currentTool = e.target.value;
+        });
+
+        document.getElementById('clearBtn').addEventListener('click', () => {
+            sources = [];
+            buffer1.fill(0);
+            buffer2.fill(0);
+            wallMap.fill(0);
+            intensityMap.fill(0);
+        });
+
+        // スリットと平面波をセットアップする関数
+        function setupSlit(type) {
+            sources = [];
+            buffer1.fill(0);
+            buffer2.fill(0);
+            wallMap.fill(0);
+            intensityMap.fill(0);
+
+            // 平面波（左端に直線状の波源を並べる）
+            for (let y = 1; y < height - 1; y++) {
+                sources.push({ x: 2, y: y, phase: 0, active: true });
+            }
+
+            // 壁のx座標 (画面の左から1/3くらい)
+            const wallX = Math.floor(width / 3);
+            const centerY = Math.floor(height / 2);
+            const slitWidth = 12; // スリットの幅
+            const slitDistance = 46; // ダブルスリットの間隔
+
+            for (let y = 0; y < height; y++) {
+                let isSlit = false;
+                
+                if (type === 'single') {
+                    // シングルスリット：中央を開ける
+                    isSlit = Math.abs(y - centerY) < slitWidth / 2;
+                } else if (type === 'double') {
+                    // ダブルスリット：2箇所開ける
+                    const isSlit1 = Math.abs(y - (centerY - slitDistance / 2)) < slitWidth / 2;
+                    const isSlit2 = Math.abs(y - (centerY + slitDistance / 2)) < slitWidth / 2;
+                    isSlit = isSlit1 || isSlit2;
+                }
+
+                if (!isSlit) {
+                    // 波の突き抜け防止のため少し厚みを持たせる
+                    for (let dx = -3; dx <= 3; dx++) {
+                        wallMap[(wallX + dx) + y * width] = 1;
+                    }
+                }
+            }
+        }
+
+        document.getElementById('presetSingleSlitBtn').addEventListener('click', () => setupSlit('single'));
+        document.getElementById('presetDoubleSlitBtn').addEventListener('click', () => setupSlit('double'));
+
+        // 座標変換関数 (画面のクリック位置 -> Canvas内部のピクセル座標)
+        function getCanvasPos(e) {
+            const rect = canvas.getBoundingClientRect();
+            // タッチとマウスの両方に対応
+            const clientX = e.touches && e.touches.length > 0 ? e.touches[0].clientX : e.clientX;
+            const clientY = e.touches && e.touches.length > 0 ? e.touches[0].clientY : e.clientY;
+            
+            const scaleX = canvas.width / rect.width;
+            const scaleY = canvas.height / rect.height;
+            
+            const x = Math.floor((clientX - rect.left) * scaleX);
+            const y = Math.floor((clientY - rect.top) * scaleY);
+            return { x, y };
+        }
+
+        // 波源を追加する関数 (phase: 位相のズレ)
+        function addSource(x, y, phase) {
+            // 端すぎる場合は追加しない
+            if (x > 1 && x < width - 1 && y > 1 && y < height - 1) {
+                sources.push({ x, y, phase: phase, active: true });
+            }
+        }
+
+        // 壁を描画または消去する関数
+        function drawWall(cx, cy, val) {
+            const brushSize = 3; // ブラシの半径
+            for (let y = -brushSize; y <= brushSize; y++) {
+                for (let x = -brushSize; x <= brushSize; x++) {
+                    const nx = cx + x;
+                    const ny = cy + y;
+                    // 円形のブラシにする
+                    if (x*x + y*y <= brushSize*brushSize) {
+                        if (nx > 0 && nx < width - 1 && ny > 0 && ny < height - 1) {
+                            const index = nx + ny * width;
+                            wallMap[index] = val;
+                            if (val === 1) {
+                                buffer1[index] = 0;
+                                buffer2[index] = 0;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        function handlePointer(e, isClick) {
+            const pos = getCanvasPos(e);
+            if (currentTool === 'source') {
+                if (isClick) addSource(pos.x, pos.y, 0); // 同位相
+            } else if (currentTool === 'source_inv') {
+                if (isClick) addSource(pos.x, pos.y, Math.PI); // 逆位相 (πずらす)
+            } else if (currentTool === 'wall' || currentTool === 'eraser') {
+                const val = currentTool === 'wall' ? 1 : 0;
+                
+                if (isClick || !lastPos) {
+                    drawWall(pos.x, pos.y, val);
+                } else {
+                    // 直前の座標から現在の座標までを直線で補間して塗りつぶす（点線になるのを防ぐ）
+                    const dx = pos.x - lastPos.x;
+                    const dy = pos.y - lastPos.y;
+                    const distance = Math.sqrt(dx * dx + dy * dy);
+                    const steps = Math.max(1, Math.floor(distance));
+                    
+                    for (let i = 0; i <= steps; i++) {
+                        const t = i / steps;
+                        const x = Math.round(lastPos.x + dx * t);
+                        const y = Math.round(lastPos.y + dy * t);
+                        drawWall(x, y, val);
+                    }
+                }
+                lastPos = pos; // 現在の座標を記録して次に備える
+            }
+        }
+
+        // イベントリスナー
+        canvas.addEventListener('mousedown', (e) => {
+            isDragging = true;
+            lastPos = null; // ドラッグ開始時にリセット
+            handlePointer(e, true);
+        });
+
+        window.addEventListener('mousemove', (e) => {
+            if (isDragging && e.target === canvas) {
+                handlePointer(e, false);
+            }
+        });
+
+        window.addEventListener('mouseup', () => {
+            isDragging = false;
+            lastPos = null; // ドラッグ終了時にリセット
+        });
+
+        canvas.addEventListener('touchstart', (e) => {
+            e.preventDefault(); // スクロール防止
+            isDragging = true;
+            lastPos = null; // ドラッグ開始時にリセット
+            handlePointer(e, true);
+        }, { passive: false });
+
+        canvas.addEventListener('touchmove', (e) => {
+            e.preventDefault();
+            if (isDragging && e.target === canvas) {
+                handlePointer(e, false);
+            }
+        }, { passive: false });
+
+        window.addEventListener('touchend', () => {
+            isDragging = false;
+            lastPos = null; // ドラッグ終了時にリセット
+        });
+
+
+        // メインの計算・描画ループ
+        function processFrame() {
+            // 1. 波動方程式による波の伝播計算 (2D Wave Equation)
+            for (let y = 1; y < height - 1; y++) {
+                for (let x = 1; x < width - 1; x++) {
+                    const index = x + y * width;
+                    
+                    if (wallMap[index] === 1) {
+                        buffer2[index] = 0; // 壁では波はゼロになり反射する
+                        continue;
+                    }
+
+                    // 周囲の4ピクセルの平均を計算し、過去の状態から引く
+                    let newVal = (
+                        buffer1[index - 1] +
+                        buffer1[index + 1] +
+                        buffer1[index - width] +
+                        buffer1[index + width]
+                    ) / 2 - buffer2[index];
+                    
+                    // 減衰マップを適用（反射か吸収かを制御）
+                    newVal *= dampingMap[index];
+
+                    // 【重要】計算の破綻（NaNや無限大になって画面が真っ黒になる現象）を防ぐ安全装置
+                    if (!isFinite(newVal)) newVal = 0;
+                    buffer2[index] = Math.max(-10, Math.min(10, newVal));
+
+                    // 強度マップの更新: 時間平均ではなく最大振幅(エンベロープ)を保持し、ゆっくり減衰させる
+                    // これにより、波が動いていても「腹（大きく振動する場所）」がくっきりと残ります
+                    intensityMap[index] = Math.max(intensityMap[index] * 0.99, Math.abs(buffer2[index]));
+                }
+            }
+
+            // 2. 波源の更新 (オシレーターとして連続的に波を発生)
+            for (const source of sources) {
+                const index = source.x + source.y * width;
+                // 位相(phase)を足すことで、逆位相の波源などを表現
+                buffer2[index] = Math.sin(time * frequency + source.phase) * 2.5; 
+            }
+
+            // 3. ピクセルデータへの書き込み (カラーマッピング)
+            for (let i = 0; i < width * height; i++) {
+                const pixelIndex = i * 4;
+
+                // 壁の描画
+                if (wallMap[i] === 1) {
+                    data[pixelIndex]     = 100; // R
+                    data[pixelIndex + 1] = 110; // G
+                    data[pixelIndex + 2] = 120; // B
+                    data[pixelIndex + 3] = 255; // Alpha
+                    continue;
+                }
+
+                if (isIntensityMode) {
+                    // 干渉縞強調モード (節と腹を可視化)
+                    const val = intensityMap[i];
+                    // スリット通過後の弱い波も見えるように、平方根をとって非線形に明るさを持ち上げる
+                    const mapped = Math.pow(val, 0.5) * 1.5;
+                    
+                    // 暗い紺(節・波がない場所) → 赤 → 黄色 → 白(強い腹) のヒートマップ
+                    data[pixelIndex]     = Math.min(255, 10 + mapped * 255); // R
+                    data[pixelIndex + 1] = Math.min(255, 15 + Math.max(0, mapped - 0.4) * 2 * 255); // G
+                    data[pixelIndex + 2] = Math.min(255, 30 + Math.max(0, mapped - 0.8) * 2 * 255); // B
+                    data[pixelIndex + 3] = 255;
+                } else {
+                    // 通常の波の描画
+                    const val = buffer2[i]; // 波の高さ
+                    const c = Math.max(0, Math.min(255, 128 + val * 128));
+                    
+                    if (val > 0) {
+                        data[pixelIndex]     = c * 0.6; // R
+                        data[pixelIndex + 1] = c * 0.9; // G
+                        data[pixelIndex + 2] = Math.min(255, c + 50); // B
+                    } else {
+                        data[pixelIndex]     = c * 0.4; // R
+                        data[pixelIndex + 1] = c * 0.6; // G
+                        data[pixelIndex + 2] = c;       // B
+                    }
+                    data[pixelIndex + 3] = 255;
+                }
+            }
+
+            // 4. Canvasに画像データを反映
+            ctx.putImageData(imgData, 0, 0);
+
+            // 5. バッファのスワップ (次フレームのために過去と現在を入れ替える)
+            let temp = buffer1;
+            buffer1 = buffer2;
+            buffer2 = temp;
+
+            // 時間を進める
+            time++;
+
+            // 次のフレームを要求
+            requestAnimationFrame(processFrame);
+        }
+
+        // シミュレーション開始
+        processFrame();
+
+        // 初期状態でデモとして中央付近に波源を1つ置く
+        setTimeout(() => {
+            if(sources.length === 0){
+                addSource(Math.floor(width / 2) - 20, Math.floor(height / 2), 0);
+            }
+        }, 500);
+
+    </script>
+</body>
+</html>
